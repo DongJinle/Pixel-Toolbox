@@ -1,0 +1,301 @@
+package net.codex.pixel.edgedual.core;
+
+import android.animation.ArgbEvaluator;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.os.Handler;
+import android.os.SystemClock;
+import android.util.LruCache;
+import android.view.Choreographer;
+import android.view.SurfaceControl;
+import java.io.File;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import net.codex.pixel.edgedual.Host;
+import net.codex.pixel.edgedual.Keys;
+
+/**
+ * Mode 2. Adds one solid colour layer inside the app's or keyboard's own window surface, covering only its
+ * navigation strip. Being a child, it follows window animations; the Launcher's handle stays above it.
+ *
+ * A new window gets its layer when its first frame is drawn, before it is revealed, using the colour remembered
+ * for that activity. Sampling then corrects it, and every change is faded.
+ *
+ * Runs on the tool's handler thread except {@link #onDrawn}. Lock order: WM lock, then {@code layers}.
+ */
+final class Fill implements Runnable {
+    private static final long FADE = 180, FRESH = 2500, TOUCH = 1500;
+    private static final class Layer {
+        SurfaceControl sc; Rect at; boolean shown;
+        int color, from, to; long t0; boolean fading;
+    }
+    private final Wm wm; private final Host host; private final Handler h; private final Sampler sampler;
+    private final Map<Object, Layer> layers = new IdentityHashMap<>();
+    /** Newly drawn windows and the time until which they are sampled closely. Guarded by {@code layers}. */
+    private final Map<Object, Long> fresh = new IdentityHashMap<>();
+    /** Activity to last result; {@link Sampler#NONE} means "draws there itself". */
+    private final LruCache<String, Integer> memory = new LruCache<>(300);
+    private static final File STORE = new File("/data/system/pixel_edge_colors");
+    private boolean dirty; private final Runnable saver = this::save;
+    private final ArgbEvaluator argb = new ArgbEvaluator();
+    private final Constructor<SurfaceControl> copy;
+    private final Method colorLayer, setColor, setWindowCrop, show, hide, remove;
+    private volatile Config cfg; private volatile boolean running; private boolean screenOn = true, animating;
+    private volatile long touchedUntil; private volatile boolean idle;
+    private Object last, pointer; private int stable; private long errAt;
+
+    Fill(Wm wm, Host host, Handler h) throws Exception {
+        this.wm = wm; this.host = host; this.h = h; sampler = new Sampler();
+        Class<SurfaceControl.Transaction> t = SurfaceControl.Transaction.class;
+        copy = SurfaceControl.class.getConstructor(SurfaceControl.class, String.class);
+        colorLayer = Ref.m(SurfaceControl.Builder.class, "setColorLayer");
+        setColor = Ref.m(t, "setColor", SurfaceControl.class, float[].class);
+        setWindowCrop = Ref.m(t, "setWindowCrop", SurfaceControl.class, int.class, int.class);
+        show = Ref.m(t, "show", SurfaceControl.class); hide = Ref.m(t, "hide", SurfaceControl.class);
+        remove = Ref.m(t, "remove", SurfaceControl.class);
+        load();
+    }
+    void configure(Config c) { cfg = c; clear(); update(); }
+    void screen(boolean on) { screenOn = on; update(); }
+    private void update() {
+        running = cfg != null && screenOn && (cfg.mode == Keys.FILL || cfg.mode == Keys.EXTEND);
+        h.removeCallbacks(this); last = null; stable = 0;
+        listen(running);
+        if (running) h.post(this);
+    }
+    void clear() {
+        synchronized (layers) {
+            for (Layer l : layers.values()) drop(l);
+            layers.clear(); fresh.clear();
+        }
+    }
+
+    /** Page changes inside one window follow a touch, so sample quickly for a moment after one. Content is not read. */
+    private void listen(boolean on) {
+        try {
+            synchronized (wm.lock) {
+                Object dc = wm.defaultDisplay.invoke(wm.wms);
+                if (on && pointer == null) {
+                    pointer = Proxy.newProxyInstance(Fill.class.getClassLoader(), new Class<?>[]{wm.pointerListener}, (p, m, a) -> {
+                        switch (m.getName()) {
+                            case "onPointerEvent":
+                                touchedUntil = SystemClock.uptimeMillis() + TOUCH;
+                                if (idle) { idle = false; h.removeCallbacks(this); h.post(this); }
+                                return null;
+                            case "hashCode": return System.identityHashCode(p);
+                            case "equals": return p == a[0];
+                            case "toString": return "PixelEdgePointer";
+                            default: return null;
+                        }
+                    });
+                    wm.addPointer.invoke(dc, pointer);
+                } else if (!on && pointer != null) { wm.removePointer.invoke(dc, pointer); pointer = null; }
+            }
+        } catch (Throwable t) { report(t); }
+    }
+
+    /** Called with the WM lock held, when a window finishes its first (or a synchronised) draw. */
+    void onDrawn(Object win) throws Exception {
+        if (!running || !wm.isPlainActivityWindow(win) || !fills((String) wm.pkg.invoke(win))) return;
+        synchronized (layers) {
+            fresh.put(win, SystemClock.uptimeMillis() + FRESH);
+            if (!layers.containsKey(win)) {
+                Integer c = memory.get(key(win));
+                Rect strip = c == null || c == Sampler.NONE ? null : strip(win, nav());
+                SurfaceControl s = (SurfaceControl) wm.surface.get(win);
+                if (strip != null && s != null && s.isValid()) {
+                    Layer l = create(win, s);
+                    l.color = l.to = c; place(l, strip);
+                }
+            }
+        }
+        h.removeCallbacks(this); h.post(this);
+    }
+    private String key(Object win) throws Exception {
+        Object ar = wm.record.get(win);
+        return ar == null ? "" : String.valueOf(wm.component.get(ar));
+    }
+    /** Remembered colours survive a restart. Only activity names and colours are stored, readable by the system only. */
+    private void load() {
+        try {
+            for (String line : Files.readAllLines(STORE.toPath())) {
+                int i = line.lastIndexOf('=');
+                if (i > 0) memory.put(line.substring(0, i), (int) Long.parseLong(line.substring(i + 1), 16));
+            }
+        } catch (java.io.IOException | NumberFormatException ignored) { }
+    }
+    private void save() {
+        if (!dirty) return;
+        dirty = false;
+        StringBuilder b = new StringBuilder();
+        for (Map.Entry<String, Integer> e : memory.snapshot().entrySet()) b.append(e.getKey()).append('=').append(Integer.toHexString(e.getValue())).append('\n');
+        File tmp = new File(STORE.getPath() + ".tmp");
+        try { Files.write(tmp.toPath(), b.toString().getBytes()); if (!tmp.renameTo(STORE)) tmp.delete(); } catch (Throwable t) { report(t); }
+    }
+    private void remember(String key, int c) {
+        if (key.isEmpty()) return;
+        Integer old = memory.put(key, c);
+        if (old == null || old != c) { dirty = true; h.removeCallbacks(saver); h.postDelayed(saver, 20000); }
+    }
+
+    @Override public void run() {
+        if (!running) return;
+        boolean hot = false;
+        try { hot = tick(); } catch (Throwable t) { report(t); }
+        h.removeCallbacks(this);
+        idle = false;
+        long d = hot ? 32 : SystemClock.uptimeMillis() < touchedUntil ? 64 : stable < 6 ? 120 : 600;
+        idle = d == 600;
+        h.postDelayed(this, d);
+    }
+    private void report(Throwable t) {
+        if (SystemClock.uptimeMillis() - errAt < 60000) return;
+        errAt = SystemClock.uptimeMillis(); host.log("fill " + android.util.Log.getStackTraceString(t));
+    }
+    private boolean tick() throws Exception {
+        List<Object> todo = new ArrayList<>(); Object win;
+        long now = SystemClock.uptimeMillis();
+        synchronized (wm.lock) {
+            synchronized (layers) {
+                for (Iterator<Map.Entry<Object, Layer>> it = layers.entrySet().iterator(); it.hasNext(); ) {
+                    Map.Entry<Object, Layer> e = it.next();
+                    if (gone(e.getKey())) { drop(e.getValue()); it.remove(); }
+                }
+                for (Iterator<Map.Entry<Object, Long>> it = fresh.entrySet().iterator(); it.hasNext(); ) {
+                    Map.Entry<Object, Long> e = it.next();
+                    if (now > e.getValue() || gone(e.getKey())) it.remove(); else todo.add(e.getKey());
+                }
+            }
+            Object dc = wm.defaultDisplay.invoke(wm.wms);
+            win = target(dc, wm.rawState.invoke(wm.controllerOf.invoke(dc)));
+        }
+        boolean hot = !todo.isEmpty();
+        if (win != last) { last = win; stable = 0; } else stable++;
+        if (win != null && !todo.contains(win)) todo.add(win);
+        for (Object w : todo) if (sample(w)) stable = 0;
+        return hot;
+    }
+    private boolean gone(Object win) throws Exception {
+        SurfaceControl p = (SurfaceControl) wm.surface.get(win);
+        return wm.removed.getBoolean(win) || p == null || !p.isValid();
+    }
+    private Rect nav() throws Exception {
+        return wm.visibleBottomNav(wm.rawState.invoke(wm.controllerOf.invoke(wm.defaultDisplay.invoke(wm.wms))));
+    }
+    /** Navigation strip in window coordinates, or null when this window must not be touched. WM lock held. */
+    private Rect strip(Object win, Rect nav) throws Exception {
+        Rect f = (Rect) wm.frame.invoke(win);
+        if (nav == null || (boolean) wm.isSecure.invoke(win) || f.bottom != nav.bottom || f.left != nav.left
+                || f.right != nav.right || nav.top - f.top <= Sampler.ABOVE) return null;
+        Rect s = new Rect(nav); s.offset(-f.left, -f.top); return s;
+    }
+    /** Returns true when the visible result changed. */
+    private boolean sample(Object win) throws Exception {
+        SurfaceControl parent = null; Rect strip; String key; Layer l;
+        synchronized (wm.lock) {
+            if (gone(win)) return false;
+            strip = strip(win, nav()); key = key(win);
+            if (strip != null) parent = copy.newInstance(wm.surface.get(win), "PixelEdge");
+        }
+        synchronized (layers) { l = layers.get(win); }
+        if (parent == null) return conceal(l);
+        try {
+            Integer c = sampler.sample(parent, l == null ? null : l.sc, strip);
+            if (c == null) return false;
+            if (sampler.same) {
+                // Often an app's own splash covering the strip for a moment. Same colour on same colour is invisible,
+                // so keep the layer where a fill is expected; otherwise stay out of the app's way.
+                Integer m = memory.get(key); boolean young;
+                synchronized (layers) { young = fresh.containsKey(win); }
+                if (m == null && !young) remember(key, Sampler.NONE);
+                if (l == null || !l.shown || (m == null ? !young : m == Sampler.NONE)) return conceal(l);
+            } else remember(key, c);
+            if (c == Sampler.NONE) return conceal(l);
+            synchronized (layers) {
+                if (!running) return false;
+                if (l == null) { l = layers.get(win); if (l == null) l = create(win, parent); }
+                if (!l.shown) { l.color = Color.alpha(sampler.below) == 255 ? sampler.below : Color.BLACK; l.to = c; place(l, strip); if (l.color != c) fade(l, c); return true; }
+                if (!strip.equals(l.at)) place(l, strip);
+                if (l.to == c) return false;
+                fade(l, c); return true;
+            }
+        } finally { parent.release(); }
+    }
+    private Object target(Object dc, Object raw) throws Exception {
+        Object ime = wm.imeWindow.get(dc), src = wm.peekSource.invoke(raw, wm.imeId);
+        if (ime != null && src != null && (boolean) wm.srcVisible.invoke(src) && (boolean) wm.isVisible.invoke(ime))
+            return fills((String) wm.pkg.invoke(ime)) ? ime : null;
+        Object w = wm.focus.get(dc);
+        if (w == null) return null;
+        if (!wm.isPlainActivityWindow(w)) {
+            Object ar = wm.record.get(w);
+            w = ar == null ? null : wm.mainWindow.invoke(ar);
+            if (w == null || !wm.isPlainActivityWindow(w)) return null;
+        }
+        return fills((String) wm.pkg.invoke(w)) ? w : null;
+    }
+    /** In extend mode, only apps excluded from extending fall back to the colour fill. */
+    private boolean fills(String p) {
+        return !cfg.exFill.contains(p) && (cfg.mode == Keys.FILL || cfg.exExtend.contains(p));
+    }
+
+    // ---- layer operations; callers hold the layers lock ----
+    private Layer create(Object win, SurfaceControl parent) throws Exception {
+        SurfaceControl.Builder b = new SurfaceControl.Builder().setName("PixelEdgeFill").setParent(parent);
+        colorLayer.invoke(b);
+        Layer l = new Layer(); l.sc = b.build(); layers.put(win, l); return l;
+    }
+    private void paint(SurfaceControl.Transaction t, Layer l) throws Exception {
+        int c = l.color;
+        setColor.invoke(t, l.sc, new float[]{Color.red(c) / 255f, Color.green(c) / 255f, Color.blue(c) / 255f});
+    }
+    private void place(Layer l, Rect strip) throws Exception {
+        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
+            paint(t, l); t.setPosition(l.sc, strip.left, strip.top);
+            setWindowCrop.invoke(t, l.sc, strip.width(), strip.height());
+            // WindowState places the main surface at 0 and child windows from 2 upwards.
+            t.setLayer(l.sc, 1); show.invoke(t, l.sc); t.apply();
+        }
+        l.at = strip; l.shown = true;
+    }
+    private void fade(Layer l, int to) {
+        l.from = l.color; l.to = to; l.t0 = 0; l.fading = true;
+        if (!animating) { animating = true; Choreographer.getInstance().postFrameCallback(this::frame); }
+    }
+    private void frame(long ns) {
+        boolean more = false;
+        synchronized (layers) {
+            try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
+                for (Layer l : layers.values()) if (l.fading) {
+                    if (l.t0 == 0) l.t0 = ns;
+                    float x = Math.min(1f, (ns - l.t0) / 1e6f / FADE), e = x * x * (3 - 2 * x);
+                    l.color = x >= 1f ? l.to : (Integer) argb.evaluate(e, l.from, l.to);
+                    paint(t, l);
+                    if (x >= 1f) l.fading = false; else more = true;
+                }
+                t.apply();
+            } catch (Throwable e) { report(e); }
+        }
+        animating = more;
+        if (more) Choreographer.getInstance().postFrameCallback(this::frame);
+    }
+    private boolean conceal(Layer l) throws Exception {
+        synchronized (layers) {
+            if (l == null || !l.shown) return false;
+            try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) { hide.invoke(t, l.sc); t.apply(); }
+            l.shown = l.fading = false; return true;
+        }
+    }
+    private void drop(Layer l) {
+        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) { remove.invoke(t, l.sc); t.apply(); }
+        catch (Throwable ignored) { }
+        l.shown = l.fading = false;
+    }
+}

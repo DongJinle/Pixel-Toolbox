@@ -1,0 +1,55 @@
+package local.pixel.simconfig;
+
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+
+final class CarrierPolicy {
+    static final String SHOW_4G = "show_4g_for_lte_data_icon_bool";
+    static final String SHOW_4G_LTE = "show_4glte_for_lte_data_icon_bool";
+    static final String VIDEO = "carrier_vt_available_bool";
+
+    static String profile(String carrier, String home) {
+        if ("46015".equals(home)) return "CBN";
+        if (home.matches("[0-9]{5,6}") && !home.startsWith("460"))
+            return home.startsWith("901") ? "UNKNOWN" : "OVERSEAS";
+        return carrier;
+    }
+
+    static void overseas(Document doc) {
+        ConfigPatch.bool(doc, ConfigPatch.VOLTE);
+        ConfigPatch.intArray(doc, ConfigPatch.NR, 1, 2);
+    }
+
+    static boolean supports(String carrier) {
+        return carrier.equals("CBN") || carrier.equals("1435") || carrier.equals("1436") || carrier.equals("2237");
+    }
+
+    static void apply(Document doc, String carrier, boolean full, boolean icon, boolean icon4g, boolean video, String region) {
+        if (full) {
+            if (!supports(carrier)) throw new IllegalArgumentException("运营商未匹配");
+            ConfigPatch.bool(doc, ConfigPatch.VOLTE);
+            ConfigPatch.bool(doc, ConfigPatch.DEFAULT);
+            ConfigPatch.intArray(doc, ConfigPatch.NR, 1, 2);
+            ConfigPatch.bool(doc, "vonr_enabled_bool");
+            ConfigPatch.bool(doc, "vonr_on_by_default_bool");
+            ConfigPatch.bool(doc, ConfigPatch.VONR_VISIBLE, false);
+            ConfigPatch.bool(doc, VIDEO, video);
+            ConfigPatch.string(doc, ConfigPatch.ICON, ConfigPatch.ICON_VALUE);
+            ConfigPatch.string(doc, ConfigPatch.GRACE, ConfigPatch.GRACE_VALUE);
+            if (carrier.equals("1436") || carrier.equals("2237")) ConfigPatch.intArray(doc, ConfigPatch.BANDS, 78);
+        }
+        if (full || icon) {
+            ConfigPatch.bool(doc, SHOW_4G, icon4g);
+            ConfigPatch.bool(doc, SHOW_4G_LTE, false);
+        }
+        if (region == null) return;
+        switch (region) {
+            case "original" -> {
+                Element existing = ConfigPatch.key(doc, ConfigPatch.COUNTRY);
+                if (existing != null) doc.getDocumentElement().removeChild(existing);
+            }
+            case "jp", "us", "gb" -> ConfigPatch.string(doc, ConfigPatch.COUNTRY, region);
+            default -> throw new IllegalArgumentException("无效的 SIM 地区代码");
+        }
+    }
+}
