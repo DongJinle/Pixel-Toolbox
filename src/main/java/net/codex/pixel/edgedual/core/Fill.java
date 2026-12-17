@@ -33,7 +33,7 @@ import net.codex.pixel.edgedual.Keys;
 final class Fill implements Runnable {
     private static final long FRESH = 2500, TOUCH = 1500, SETTLE = 3500, BURST = 300;
     private static final class Layer {
-        SurfaceControl sc; Rect at; boolean shown;
+        SurfaceControl sc; Rect at; boolean shown; int z;
         int color, to; float r, g, b; boolean fading, nudge;
     }
     private final Wm wm; private final Host host; private final Handler h; private final Sampler sampler;
@@ -114,7 +114,7 @@ final class Fill implements Runnable {
                     Layer l = create(win, s);
                     l.color = l.to = c; place(l, strip);
                 }
-            }
+            } else restack(win);
         }
         h.removeCallbacks(this); h.post(this);
     }
@@ -181,6 +181,8 @@ final class Fill implements Runnable {
         boolean hot = !todo.isEmpty();
         if (win != last) { last = win; stable = 0; } else stable++;
         if (win != null && !todo.contains(win)) todo.add(win);
+        // With the keyboard up the app's strip is covered; only the keyboard itself matters.
+        if (win != null && wm.record.get(win) == null) { todo.clear(); todo.add(win); }
         for (Object w : todo) if (sample(w)) { stable = 0; changedAt = SystemClock.uptimeMillis(); }
         return hot;
     }
@@ -200,16 +202,21 @@ final class Fill implements Runnable {
     }
     /** Returns true when the visible result changed. */
     private boolean sample(Object win) throws Exception {
-        SurfaceControl parent = null; Rect strip; String key; Layer l;
+        SurfaceControl parent = null, ime = null; Rect strip; String key; Layer l;
         synchronized (wm.lock) {
             if (gone(win)) return false;
             strip = strip(win, nav()); key = key(win);
-            if (strip != null) parent = copy.newInstance(wm.surface.get(win), "PixelEdge");
+            if (strip != null) {
+                parent = copy.newInstance(wm.surface.get(win), "PixelEdge");
+                // The keyboard is layered relative to the app window, so a capture of the app would include it.
+                Object i = wm.imeWindow.get(wm.defaultDisplay.invoke(wm.wms));
+                if (i != null && i != win && !gone(i)) ime = copy.newInstance(wm.surface.get(i), "PixelEdge");
+            }
         }
         synchronized (layers) { l = layers.get(win); }
         if (parent == null) return conceal(l);
         try {
-            Integer c = sampler.sample(parent, l == null ? null : l.sc, strip);
+            Integer c = sampler.sample(parent, l == null ? null : l.sc, ime, strip);
             if (c == null) return false;
             if (sampler.same) {
                 // Often an app's own splash covering the strip for a moment. Same colour on same colour is invisible,
@@ -228,7 +235,7 @@ final class Fill implements Runnable {
                 if (l.to == c) return false;
                 fade(l, c); return true;
             }
-        } finally { parent.release(); }
+        } finally { parent.release(); if (ime != null) ime.release(); }
     }
     private Object target(Object dc, Object raw) throws Exception {
         Object ime = wm.imeWindow.get(dc), src = wm.peekSource.invoke(raw, wm.imeId);
@@ -252,7 +259,19 @@ final class Fill implements Runnable {
     private Layer create(Object win, SurfaceControl parent) throws Exception {
         SurfaceControl.Builder b = new SurfaceControl.Builder().setName("PixelEdgeFill").setParent(parent);
         colorLayer.invoke(b);
-        Layer l = new Layer(); l.sc = b.build(); layers.put(win, l); return l;
+        Layer l = new Layer(); l.sc = b.build();
+        // The system puts the keyboard at layer 1 of the app window. Stay below it: share layer 0 with the app's own
+        // surface, where the one created later is on top. Nothing is stacked on the keyboard window itself.
+        l.z = wm.record.get(win) == null ? 1 : 0;
+        layers.put(win, l); return l;
+    }
+    /** The app may have got a new surface, which would now cover the old layer: put a fresh one on top of it. */
+    private void restack(Object win) throws Exception {
+        Layer o = layers.get(win); SurfaceControl s = (SurfaceControl) wm.surface.get(win);
+        if (o == null || !o.shown || s == null || !s.isValid()) return;
+        Layer l = create(win, s);
+        l.color = o.color; l.to = o.to; l.r = o.r; l.g = o.g; l.b = o.b; l.fading = o.fading;
+        place(l, o.at); drop(o);
     }
     private void paint(SurfaceControl.Transaction t, Layer l) throws Exception {
         int c = l.color;
@@ -266,8 +285,7 @@ final class Fill implements Runnable {
         try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
             paint(t, l); t.setPosition(l.sc, strip.left, strip.top);
             setWindowCrop.invoke(t, l.sc, strip.width(), strip.height());
-            // WindowState places the main surface at 0 and child windows from 2 upwards.
-            t.setLayer(l.sc, 1); show.invoke(t, l.sc); t.apply();
+            t.setLayer(l.sc, l.z); show.invoke(t, l.sc); t.apply();
         }
         l.at = strip; l.shown = true;
     }

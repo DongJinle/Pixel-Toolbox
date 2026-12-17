@@ -28,11 +28,12 @@ final class Sampler {
     }
 
     /** @param strip navigation strip in window coordinates. Returns an opaque colour, or NONE. Null = capture failed. */
-    Integer sample(SurfaceControl win, SurfaceControl fill, Rect strip) throws Exception {
+    Integer sample(SurfaceControl win, SurfaceControl fill, SurfaceControl ime, Rect strip) throws Exception {
         Object b = argsB.newInstance(win);
         crop.invoke(b, new Rect(strip.left, strip.top - ABOVE, strip.right, strip.bottom));
         scale.invoke(b, SX, 1f); format.invoke(b, 1);
-        if (fill != null) exclude.invoke(b, (Object) new SurfaceControl[]{fill});
+        if (fill != null || ime != null) exclude.invoke(b, (Object) (fill == null ? new SurfaceControl[]{ime}
+                : ime == null ? new SurfaceControl[]{fill} : new SurfaceControl[]{fill, ime}));
         Object buf = capture.invoke(null, build.invoke(b));
         if (buf == null) return null;
         Bitmap hw = null, sw = null;

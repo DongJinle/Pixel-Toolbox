@@ -11,8 +11,8 @@ android {
         applicationId = "net.codex.nativeclone"
         minSdk = 31
         targetSdk = 36
-        versionCode = 21
-        versionName = "2.0.1"
+        versionCode = 22
+        versionName = "2.0.2"
         resValue("string", "repo", providers.gradleProperty("repo").getOrElse(""))
     }
     signingConfigs {
