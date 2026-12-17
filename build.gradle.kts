@@ -11,8 +11,8 @@ android {
         applicationId = "net.codex.nativeclone"
         minSdk = 31
         targetSdk = 36
-        versionCode = 22
-        versionName = "2.0.2"
+        versionCode = 23
+        versionName = "2.0.3"
         resValue("string", "repo", providers.gradleProperty("repo").getOrElse(""))
     }
     signingConfigs {
@@ -24,6 +24,8 @@ android {
             keyPassword = storePassword
         }
     }
+    // libsu.so is run as a program, so it has to be unpacked on install.
+    packaging { jniLibs { useLegacyPackaging = true } }
     buildFeatures { compose = true }
     buildTypes {
         getByName("release") {

@@ -39,7 +39,7 @@ internal class CarrierEngine(private val context: Context) {
     private fun run(command: String, args: List<String> = rootArgs): Pair<Int, ByteArray> {
         val output = File.createTempFile("root-", ".log", scratch)
         try {
-            val process = ProcessBuilder(args + command).redirectErrorStream(true).redirectOutput(output).start()
+            val process = net.codex.nativeclone.Su.start(ProcessBuilder(args + command).redirectErrorStream(true).redirectOutput(output))
             if (!process.waitFor(25, TimeUnit.SECONDS)) {
                 process.destroyForcibly()
                 error("Root 操作超时")

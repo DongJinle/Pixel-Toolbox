@@ -71,7 +71,7 @@ public final class CloneBackend {
     }
 
     public static String su(String command) throws Exception {
-        final Process process = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
+        final Process process = Su.start(new ProcessBuilder("su", "-c", command).redirectErrorStream(true));
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
         Thread reader = new Thread(new Runnable() {
             @Override
