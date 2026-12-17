@@ -2,15 +2,15 @@
 
 给已 Root 的 Pixel 手机用的小工具，界面采用 Material 3 Expressive。
 
-- **SIM 配置**：为所选 SIM 写入 5G SA / NSA、VoLTE、VoNR 配置，调整 LTE 图标。需要 Root。配置写入系统文件，重启后继续有效，不用像 Shizuku + IMS 类工具那样重新设置。临时 Root 也可以用，系统更新后可能需要重新写入。
+- **SIM 配置**：为所选 SIM 写入 5G SA / NSA、VoLTE、VoNR 配置，调整 LTE 图标。需要 Root。配置写入系统文件，正常重启会保留，不用像 Shizuku + IMS 类工具那样重新设置。更新系统后需要重新写入一次。临时 Root 也可以用。
 - **底部沉浸**：让应用内容延伸到小白条下方，或用相邻颜色填充底部黑边。需要 LSPosed，作用域只选“系统框架”。
-- **应用双开**：用系统自带的克隆空间创建独立副本。需要 Root。
+- **应用双开**：用系统自带的克隆空间创建副本。账号和聊天记录分开，照片和视频与主空间共用。需要 Root。
 
-<img src="docs/images/使用说明-1.png" width="360" alt="首页和功能介绍"> <img src="docs/images/使用说明-3.png" width="360" alt="配置方式对比">
+<img src="docs/images/使用教程-2.png" width="360" alt="首页和功能介绍"> <img src="docs/images/使用教程-1.png" width="360" alt="三种方案对比">
 
 ## 下载与使用
 
-在 [Releases](../../releases/latest) 下载 APK。使用方法见[使用说明](docs/使用说明.md)或[图片版](docs/images/使用说明-长图.png)。
+在 [Releases](../../releases/latest) 下载 APK。使用方法见[使用说明](docs/使用说明.md)或[图片版](docs/images/使用教程-长图.png)。
 
 SIM 配置和应用双开需要 Android 12 或更高版本，底部沉浸需要 Android 15 或更高版本。目前只在 Pixel 10 Pro（Android 17）上测试过。
 
