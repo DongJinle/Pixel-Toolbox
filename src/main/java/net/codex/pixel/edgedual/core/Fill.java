@@ -1,6 +1,5 @@
 package net.codex.pixel.edgedual.core;
 
-import android.animation.ArgbEvaluator;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.os.Handler;
@@ -26,15 +25,16 @@ import net.codex.pixel.edgedual.Keys;
  * navigation strip. Being a child, it follows window animations; the Launcher's handle stays above it.
  *
  * A new window gets its layer when its first frame is drawn, before it is revealed, using the colour remembered
- * for that activity. Sampling then corrects it, and every change is faded.
+ * for that activity. Sampling then corrects it. The shown colour chases the latest sample every frame; it never
+ * restarts an animation, so it keeps up while the app itself is cross-fading between pages of one window.
  *
  * Runs on the tool's handler thread except {@link #onDrawn}. Lock order: WM lock, then {@code layers}.
  */
 final class Fill implements Runnable {
-    private static final long FADE = 180, FRESH = 2500, TOUCH = 1500;
+    private static final long FRESH = 2500, TOUCH = 1500, SETTLE = 3500, BURST = 300;
     private static final class Layer {
         SurfaceControl sc; Rect at; boolean shown;
-        int color, from, to; long t0; boolean fading;
+        int color, to; float r, g, b; boolean fading, nudge;
     }
     private final Wm wm; private final Host host; private final Handler h; private final Sampler sampler;
     private final Map<Object, Layer> layers = new IdentityHashMap<>();
@@ -44,11 +44,11 @@ final class Fill implements Runnable {
     private final LruCache<String, Integer> memory = new LruCache<>(300);
     private static final File STORE = new File("/data/system/pixel_edge_colors");
     private boolean dirty; private final Runnable saver = this::save;
-    private final ArgbEvaluator argb = new ArgbEvaluator();
     private final Constructor<SurfaceControl> copy;
     private final Method colorLayer, setColor, setWindowCrop, show, hide, remove;
     private volatile Config cfg; private volatile boolean running; private boolean screenOn = true, animating;
-    private volatile long touchedUntil; private volatile boolean idle;
+    private volatile long touchedAt = -SETTLE; private volatile boolean idle;
+    private long changedAt = -BURST, frameAt;
     private Object last, pointer; private int stable; private long errAt;
 
     Fill(Wm wm, Host host, Handler h) throws Exception {
@@ -86,7 +86,7 @@ final class Fill implements Runnable {
                     pointer = Proxy.newProxyInstance(Fill.class.getClassLoader(), new Class<?>[]{wm.pointerListener}, (p, m, a) -> {
                         switch (m.getName()) {
                             case "onPointerEvent":
-                                touchedUntil = SystemClock.uptimeMillis() + TOUCH;
+                                touchedAt = SystemClock.uptimeMillis();
                                 if (idle) { idle = false; h.removeCallbacks(this); h.post(this); }
                                 return null;
                             case "hashCode": return System.identityHashCode(p);
@@ -151,7 +151,9 @@ final class Fill implements Runnable {
         try { hot = tick(); } catch (Throwable t) { report(t); }
         h.removeCallbacks(this);
         idle = false;
-        long d = hot ? 32 : SystemClock.uptimeMillis() < touchedUntil ? 64 : stable < 6 ? 120 : 600;
+        // Closely while the colour is moving, briefly after a touch, then slower for pages that load late.
+        long now = SystemClock.uptimeMillis(), since = now - touchedAt;
+        long d = now - changedAt < BURST ? 8 : hot || since < TOUCH ? 24 : since < SETTLE ? 64 : stable < 6 ? 120 : 600;
         idle = d == 600;
         h.postDelayed(this, d);
     }
@@ -179,7 +181,7 @@ final class Fill implements Runnable {
         boolean hot = !todo.isEmpty();
         if (win != last) { last = win; stable = 0; } else stable++;
         if (win != null && !todo.contains(win)) todo.add(win);
-        for (Object w : todo) if (sample(w)) stable = 0;
+        for (Object w : todo) if (sample(w)) { stable = 0; changedAt = SystemClock.uptimeMillis(); }
         return hot;
     }
     private boolean gone(Object win) throws Exception {
@@ -255,6 +257,10 @@ final class Fill implements Runnable {
     private void paint(SurfaceControl.Transaction t, Layer l) throws Exception {
         int c = l.color;
         setColor.invoke(t, l.sc, new float[]{Color.red(c) / 255f, Color.green(c) / 255f, Color.blue(c) / 255f});
+        // The display HAL skips validation when only a solid colour changed and keeps scanning out the old one, until
+        // something else forces a validation. An alpha change is always validated; 0.998 is not visible. Screen
+        // recordings are composed separately and never show the stale colour.
+        l.nudge = !l.nudge; t.setAlpha(l.sc, l.nudge ? 0.998f : 1f);
     }
     private void place(Layer l, Rect strip) throws Exception {
         try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
@@ -266,19 +272,26 @@ final class Fill implements Runnable {
         l.at = strip; l.shown = true;
     }
     private void fade(Layer l, int to) {
-        l.from = l.color; l.to = to; l.t0 = 0; l.fading = true;
-        if (!animating) { animating = true; Choreographer.getInstance().postFrameCallback(this::frame); }
+        l.to = to;
+        if (!l.fading) { l.fading = true; l.r = Color.red(l.color); l.g = Color.green(l.color); l.b = Color.blue(l.color); }
+        if (!animating) { animating = true; frameAt = 0; Choreographer.getInstance().postFrameCallback(this::frame); }
     }
     private void frame(long ns) {
         boolean more = false;
+        float dt = frameAt == 0 ? 8 : Math.max(0, Math.min(50, (ns - frameAt) / 1e6f)); frameAt = ns;
         synchronized (layers) {
             try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
                 for (Layer l : layers.values()) if (l.fading) {
-                    if (l.t0 == 0) l.t0 = ns;
-                    float x = Math.min(1f, (ns - l.t0) / 1e6f / FADE), e = x * x * (3 - 2 * x);
-                    l.color = x >= 1f ? l.to : (Integer) argb.evaluate(e, l.from, l.to);
+                    float dr = Color.red(l.to) - l.r, dg = Color.green(l.to) - l.g, db = Color.blue(l.to) - l.b;
+                    float far = Math.max(Math.abs(dr), Math.max(Math.abs(dg), Math.abs(db)));
+                    // Large gaps (white to black) close fast, small ones stay gentle.
+                    float k = 1 - (float) Math.exp(-dt / (far > 48 ? 18f : 36f));
+                    if (far < 1.5f) { l.color = l.to; l.fading = false; }
+                    else {
+                        l.r += dr * k; l.g += dg * k; l.b += db * k; more = true;
+                        l.color = Color.rgb(Math.round(l.r), Math.round(l.g), Math.round(l.b));
+                    }
                     paint(t, l);
-                    if (x >= 1f) l.fading = false; else more = true;
                 }
                 t.apply();
             } catch (Throwable e) { report(e); }
