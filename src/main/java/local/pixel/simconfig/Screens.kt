@@ -458,6 +458,7 @@ private fun place(sim: Sim) = (sim.slot?.let { "卡槽 ${it + 1} · " } ?: "") +
                     Section("配置信息")
                     val region = summaryValue(ConfigPatch.COUNTRY)?.takeIf { it.isNotBlank() }?.uppercase()
                     Line("SIM 地区", region ?: if (row.fields.isEmpty() && effective == null) missing else "原始地区", first = true)
+                    Line("运营商编号", if (sim.fileId == sim.carrier) sim.carrier else "${sim.carrier} · 细分 ${sim.fileId}")
                     if (row.fields.isEmpty() || row.savedSource != null || row.state.contains("已重置")) {
                         Line("配置来源", row.savedSource ?: when {
                             row.fields.isNotEmpty() -> "本地配置文件"

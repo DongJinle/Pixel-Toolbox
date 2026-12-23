@@ -79,7 +79,7 @@ internal class Model private constructor(private val context: Context) {
                         }
                         preloadSystem(context, row, inventory).copy(
                             reloadPending = row.reloadPending || row.sim.id in pendingReload
-                        ).also { result ->
+                        ).verified().also { result ->
                             if (result.savedSource != "上次读取记录") runCatching { engine.rememberRead(result) }
                         }
                     }
@@ -133,7 +133,7 @@ internal class Model private constructor(private val context: Context) {
                     }.let { changed ->
                         val inventory = runCatching { engine.cards() }.getOrNull()
                         changed.map {
-                            preloadSystem(context, it, inventory).also { result ->
+                            preloadSystem(context, it, inventory).verified().also { result ->
                                 if (result.savedSource != "上次读取记录") runCatching { engine.rememberRead(result) }
                             }
                         }
@@ -291,6 +291,10 @@ private fun preloadSystem(context: android.content.Context, row: SimResult, inve
         { row.copy(live = null, liveStatus = it.message ?: "系统配置无法读取") }
     )
 }
+
+private fun SimResult.verified() =
+    if (!reloadPending && CarrierPolicy.notApplied(state, live?.get(ConfigPatch.VOLTE)))
+        copy(state = "未生效 · 文件已写入，系统还没采用；重载电话服务或重启后再检查") else this
 
 internal fun readSystemValues(context: android.content.Context, sim: Sim, inventory: Pair<List<Sim>, Boolean>?): Map<String, String> {
     val slot = checkNotNull(sim.slot)

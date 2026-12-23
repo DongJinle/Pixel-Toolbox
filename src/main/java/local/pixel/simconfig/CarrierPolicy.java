@@ -15,6 +15,11 @@ final class CarrierPolicy {
         return carrier;
     }
 
+    /** The files match, but the value the system is actually using does not. Null means it could not be read. */
+    static boolean notApplied(String state, String systemVolte) {
+        return ("已符合".equals(state) || "已写入".equals(state)) && systemVolte != null && !"true".equals(systemVolte);
+    }
+
     static void overseas(Document doc) {
         ConfigPatch.bool(doc, ConfigPatch.VOLTE);
         ConfigPatch.intArray(doc, ConfigPatch.NR, 1, 2);

@@ -55,6 +55,11 @@ public final class CarrierPolicyTest {
         var saved = foreign.getDocumentElement().cloneNode(true);
         CarrierPolicy.overseas(foreign);
         assert saved.isEqualNode(foreign.getDocumentElement());
+        assert CarrierPolicy.notApplied("已符合", "false");
+        assert CarrierPolicy.notApplied("已写入", "false");
+        assert !CarrierPolicy.notApplied("已符合", "true");
+        assert !CarrierPolicy.notApplied("已符合", null);
+        assert !CarrierPolicy.notApplied("未写入", "false");
         System.out.println("PASS: carrier policy, repeat no-op, video default, region preservation and 4G/LTE");
     }
 }

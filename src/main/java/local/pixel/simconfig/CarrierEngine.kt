@@ -14,13 +14,15 @@ import javax.xml.transform.dom.DOMSource
 import javax.xml.transform.stream.StreamResult
 
 internal data class Sim(val id: String, val carrier: String, val base: String?, val slot: Int? = null,
-    val conflict: Boolean = false, val home: String = "", val provider: String = "", val network: String = "", val roaming: String = "", val dataRoaming: String = "") {
+    val conflict: Boolean = false, val home: String = "", val provider: String = "", val network: String = "", val roaming: String = "", val dataRoaming: String = "",
+    // Android names its per-SIM config files by the specific carrier id, which can differ from the carrier id.
+    val fileId: String = carrier) {
     val profile get() = if (conflict) "UNKNOWN" else CarrierPolicy.profile(carrier, home)
     val overseas get() = profile == "OVERSEAS"
     val area: String get() = HomeArea.label(home)
     val name: String get() = when (profile) { "CBN" -> "中国广电"; "OVERSEAS" -> if (provider.isBlank()) HomeArea.label(home) else provider; "1435" -> "中国移动"; "1436" -> "中国联通"; "2237" -> "中国电信"; else -> "运营商 $carrier" }
     val label get() = slot?.let { "卡槽 ${it + 1} · $name" } ?: "$name · 尾号 ${id.takeLast(4)}"
-    val suffix get() = "$id-$carrier.xml"
+    val suffix get() = "$id-$fileId.xml"
 }
 internal data class SimResult(val sim: Sim, val state: String, val fields: Map<String, Pair<String?, String?>> = emptyMap(), val canRestore: Boolean = false,
     val live: Map<String, String>? = null, val liveStatus: String? = null, val savedSource: String? = null,
@@ -112,8 +114,23 @@ internal class CarrierEngine(private val context: Context) {
         for (m in slotPattern.findAll(raw)) slots[m.groupValues[1].uppercase()] = m.groupValues[2].toInt() to m.groupValues[3]
         val redactedActive = Regex("sim_id=[0-9]+").findAll(raw).count() != slots.size
         val identified = code == 0 && (raw.contains("No result found") || raw.startsWith("Row:")) && !redactedActive
+        val subs = runCatching { context.getSystemService(android.telephony.SubscriptionManager::class.java)
+            .activeSubscriptionInfoList.orEmpty() }.getOrDefault(emptyList())
+        val specific = slots.mapNotNull { (id, info) ->
+            val sub = subs.singleOrNull { it.simSlotIndex == info.first } ?: return@mapNotNull null
+            if (!identified || (!sub.iccId.isNullOrBlank() && !sub.iccId.equals(id, true))) return@mapNotNull null
+            runCatching { context.getSystemService(android.telephony.TelephonyManager::class.java)
+                .createForSubscriptionId(sub.subscriptionId).simSpecificCarrierId }.getOrNull()
+                ?.takeIf { it >= 0 }?.let { id to it.toString() }
+        }.toMap()
         val all = files.groupBy { it.groupValues[2].uppercase() }.mapNotNull { (id, variants) ->
             val slot = slots[id]
+            val system = specific[id]
+            if (slot != null && system != null) {
+                // Only the file the system itself reads counts for an inserted card.
+                val base = variants.firstOrNull { it.groupValues[1].isEmpty() && it.groupValues[3] == system }?.value
+                return@mapNotNull Sim(variants.first().groupValues[2], slot.second, base, slot.first, fileId = system)
+            }
             val candidates = variants.filter { it.groupValues[1].isEmpty() }.ifEmpty { variants }
             val choice = candidates.firstOrNull { it.groupValues[3] == slot?.second }
                 ?: candidates.distinctBy { it.groupValues[3] }.singleOrNull()
@@ -121,7 +138,7 @@ internal class CarrierEngine(private val context: Context) {
             val same = variants.filter { it.groupValues[3] == choice.groupValues[3] }
             Sim(choice.groupValues[2], choice.groupValues[3], same.firstOrNull { it.groupValues[1].isEmpty() }?.value, slot?.first)
         }.toMutableList()
-        for ((id, info) in slots) if (all.none { it.id.equals(id, true) }) all += Sim(id, info.second, null, info.first)
+        for ((id, info) in slots) if (all.none { it.id.equals(id, true) }) all += Sim(id, info.second, null, info.first, fileId = specific[id] ?: info.second)
         for ((key, value) in prefs.all) {
             if (!key.startsWith("paused-card:") || value !is String) continue
             val parts = value.split(':')
@@ -130,8 +147,6 @@ internal class CarrierEngine(private val context: Context) {
         }
         val metadata = Regex("""icc_id=([0-9A-Fa-f]{8,40}), sim_id=-?[0-9]+, carrier_id=-?[0-9]+, mcc_string=([0-9]{3}), mnc_string=([0-9]{2,3}), carrier_name=([^\r\n]*)""")
             .findAll(raw).associate { it.groupValues[1].uppercase() to it.groupValues }
-        val subs = runCatching { context.getSystemService(android.telephony.SubscriptionManager::class.java)
-            .activeSubscriptionInfoList.orEmpty() }.getOrDefault(emptyList())
         return all.map { card ->
             val meta = metadata[card.id.uppercase()]
             val home = meta?.let { it[2] + it[3] }.orEmpty()
@@ -171,7 +186,7 @@ internal class CarrierEngine(private val context: Context) {
     }.getOrDefault(emptyMap())
     private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     private fun target(sim: Sim) = "${prefix}override-${sim.suffix}"
-    private fun backup(sim: Sim) = AtomicFile(File(context.filesDir, "${key(sim)}-${sim.carrier}.json"))
+    private fun backup(sim: Sim) = AtomicFile(File(context.filesDir, "${key(sim)}-${sim.fileId}.json"))
     private fun bytes(name: String): ByteArray? {
         check(pattern.matches(name))
         val path = q("$dir/$name")
@@ -221,7 +236,7 @@ internal class CarrierEngine(private val context: Context) {
             """.trimIndent()
             if (verifySim != null) {
                 val (cards, identified) = cards()
-                check(identified && cards.any { it.slot == verifySim.slot && it.carrier == verifySim.carrier &&
+                check(identified && cards.any { it.slot == verifySim.slot && it.carrier == verifySim.carrier && it.fileId == verifySim.fileId &&
                     it.id.equals(verifySim.id, true) }) { "当前 SIM 已变化，请重新检查后再写入" }
             }
             root(command)
