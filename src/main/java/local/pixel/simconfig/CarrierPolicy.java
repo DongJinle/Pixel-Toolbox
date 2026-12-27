@@ -15,6 +15,27 @@ final class CarrierPolicy {
         return carrier;
     }
 
+    /**
+     * The card number as Android spells it in its file names. The system decodes it as BCD, which stops at the first
+     * letter (IccUtils.bcdToString), while the SIM table keeps the full number. Some China Mobile cards contain letters.
+     */
+    static String fileIccid(String iccid) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < iccid.length(); i++) {
+            char c = iccid.charAt(i);
+            if (c >= '0' && c <= '9') out.append(c);
+            else if (i % 2 == 0 || (c != 'f' && c != 'F')) break;
+        }
+        return out.toString();
+    }
+
+    /** Last four digits of a phone number, or null when there is no usable number. */
+    static String phoneTail(String number) {
+        if (number == null) return null;
+        String digits = number.replaceAll("[^0-9]", "");
+        return digits.length() < 7 ? null : digits.substring(digits.length() - 4);
+    }
+
     /** The files match, but the value the system is actually using does not. Null means it could not be read. */
     static boolean notApplied(String state, String systemVolte) {
         return ("已符合".equals(state) || "已写入".equals(state)) && systemVolte != null && !"true".equals(systemVolte);

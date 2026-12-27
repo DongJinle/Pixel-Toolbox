@@ -37,7 +37,7 @@ final class Wm {
         controllerOf = Ref.m(dc, "getInsetsStateController");
         rawState = Ref.m(isc, "getRawInsetsState");
         notifyInsets = Ref.m(isc, "notifyInsetsChanged");
-        focus = Ref.f(dc, "mCurrentFocus"); imeWindow = Ref.f(dc, "mImeWindow");
+        focus = Ref.f(dc, "mCurrentFocus"); imeWindow = Ref.any(dc, "mImeWindow", "mInputMethodWindow") /* Android 15 and 16 */;
         attrs = Ref.f(ws, "mAttrs"); removed = Ref.f(ws, "mRemoved"); record = Ref.f(ws, "mActivityRecord");
         surface = Ref.f(ws, "mSurfaceControl");
         pkg = Ref.m(ws, "getOwningPackage"); frame = Ref.m(ws, "getFrame");

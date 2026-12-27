@@ -4,6 +4,14 @@ import org.w3c.dom.Document;
 
 public final class CarrierPolicyTest {
     public static void main(String[] args) throws Exception {
+        // Same result as IccUtils.bcdToString on the card's own bytes.
+        assert "89860012345678901234".equals(CarrierPolicy.fileIccid("89860012345678901234"));
+        assert "898600".equals(CarrierPolicy.fileIccid("898600A1234567890123")) && "898600".equals(CarrierPolicy.fileIccid("898600a1234567890123"));
+        assert "8986001".equals(CarrierPolicy.fileIccid("8986001B234567890123"));
+        assert "8986001234".equals(CarrierPolicy.fileIccid("8986001F234D567890"));
+        assert "8986001234567890123".equals(CarrierPolicy.fileIccid("8986001234567890123F"));
+        assert "1234".equals(CarrierPolicy.phoneTail("+8613800001234")) && "1234".equals(CarrierPolicy.phoneTail("138 0000 1234"));
+        assert CarrierPolicy.phoneTail("NULL") == null && CarrierPolicy.phoneTail("") == null && CarrierPolicy.phoneTail(null) == null && CarrierPolicy.phoneTail("10000") == null;
         Document mobile = ConfigPatch.newBundle("61");
         Document missing = ConfigPatch.newBundle("61");
         ConfigPatch.bool(mobile, ConfigPatch.VOLTE);

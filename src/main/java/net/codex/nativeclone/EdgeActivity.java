@@ -89,17 +89,20 @@ public final class EdgeActivity extends Activity {
     private void send(Intent i) {
         Client.send(this, i, (code, data) -> {
             boolean live = code == 1;
-            String t = live ? "模块已生效" : code == 2 ? "初始化失败" : "模块未生效";
+            String t = live ? "模块已生效" : code == 2 ? "和当前系统不兼容" : "模块未生效";
             if (!t.contentEquals(title.getText())) cookie.set(live ? R.drawable.ic_check : R.drawable.ic_alert,
                     live ? "primary" : "error_container", live ? "on_primary" : "on_error_container");
             title.setText(t); state.setVisibility(live ? View.GONE : View.VISIBLE);
-            detail.setText(live ? "版本 " + data : code == 2 ? data : "请在 LSPosed 启用“Pixel 工具箱”并勾选“系统框架”，然后重启。临时 Root 只能软重启。需要 Android 15 或更高版本。");
+            detail.setText(live ? "版本 " + data : code == 2 ? "模块已经加载，不用再重启。请把下面的内容和系统版本发给开发者：\n" + data : "请在 LSPosed 启用“Pixel 工具箱”并勾选“系统框架”。勾选后要重启才生效：\n· 临时 Root：只能软重启，不能整机重启\n· 刷 boot 的 Root：正常重启即可\n需要 Android 15 或更高版本。");
+            fill = data == null || !data.contains(Keys.NO_FILL);
+            if (live && !fill) { state.setVisibility(View.VISIBLE); detail.setText("当前系统不支持取色填充，底部延伸可以使用。"); }
             render(Client.mode(this), live);
         });
     }
+    private boolean fill = true;
     private void render(int mode, boolean live) {
         int m = mode < 0 || mode > 2 ? 0 : mode;
-        for (int i = 0; i < 3; i++) { if (shown != m) seg[i].set(i == m, shown >= 0); seg[i].setEnabled(live); }
+        for (int i = 0; i < 3; i++) { if (shown != m) seg[i].set(i == m, shown >= 0); seg[i].setEnabled(live && (i != Keys.FILL || fill)); }
         if (shown != m) { preview.set(m, shown >= 0); note.setText(NOTES[m]); }
         shown = m;
         int n = Client.exceptions(this, m).size();

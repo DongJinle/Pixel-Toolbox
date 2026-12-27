@@ -27,7 +27,7 @@ abstract class PageActivity : ComponentActivity() {
     internal val model by lazy { Model.get(this) }
     internal val asks = Asks()
     private var front by mutableStateOf(false)
-    private val phonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val phonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { model.phoneAnswered(it) }
     protected fun requestPhone() = phonePermission.launch(android.Manifest.permission.READ_PHONE_STATE)
     protected fun open(page: Class<*>) = startActivity(Intent(this, page))
 
@@ -44,7 +44,7 @@ abstract class PageActivity : ComponentActivity() {
             }
             MaterialExpressiveTheme(colorScheme = colors, typography = AppType, motionScheme = MotionScheme.expressive()) {
                 CompositionLocalProvider(LocalContentColor provides colors.onSurface) {
-                    LaunchedEffect(model.tools.root) { if (model.tools.root && !model.loaded) model.scan() }
+                    LaunchedEffect(model.tools.root) { if (!model.tools.root) model.readBare() else model.scan(force = !model.loaded) }
                     Box(Modifier.fillMaxSize().background(colors.surfaceContainer)) { content() }
                     Dialogs(model, front, ::requestPhone, asks)
                 }
@@ -84,10 +84,14 @@ class MainActivity : PageActivity() {
         if (forwardShortcut(intent)) return
         nightMode()
         show {
-            Hub(model.tools, model.current, model.status, model.loaded, model.pendingReload.isNotEmpty(), model.theme, { model.switchTheme(); nightMode() },
+            Hub(model.tools, model.bare, { model.withPhone(::requestPhone) {
+                if (it) model.readBare() else android.widget.Toast.makeText(this, "没有电话权限，可以在系统设置里允许", android.widget.Toast.LENGTH_LONG).show()
+            } }, model.current, model.status, model.loaded, model.pendingReload.isNotEmpty(), model.theme, { model.switchTheme(); nightMode() },
                 openSim = { open(SimActivity::class.java) }, openStatus = { open(StatusActivity::class.java) })
         }
     }
+
+    override fun onResume() { super.onResume(); model.tools.checkUpdate() }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)

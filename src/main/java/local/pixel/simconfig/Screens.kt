@@ -63,6 +63,8 @@ private val Page get() = RoundedCornerShape(28.dp)
 /** Older records carry this note; every write is manual now. */
 private const val manual = " · 仅手动写入"
 private val good = listOf("已符合", "已写入")
+/** "已符合" only means that nothing had to change; to the user the card is written either way. */
+internal fun shownState(row: SimResult) = row.state.removeSuffix(manual).let { if (it !in good) it else if (row.reloadPending) "已写入 · 重载电话服务后生效" else "已写入" }
 
 /** Pinned bar: the title shows up only after the large one has scrolled away. Double-tap returns to the top. */
 @Composable internal fun TopStrip(title: String, list: LazyListState, start: (@Composable () -> Unit)? = null, end: @Composable RowScope.() -> Unit = {}) {
@@ -216,9 +218,10 @@ private fun mark(row: SimResult): String = row.sim.slot?.let { "${it + 1}" } ?: 
                         val ink = if (checked) LocalContentColor.current else MaterialTheme.colorScheme.onSurfaceVariant
                         listOfNotNull(place(row.sim),
                             listOf(row.sim.area, row.sim.roaming).filter { it.isNotBlank() }.joinToString(" · ").takeIf { row.sim.overseas },
-                            "实验性适配".takeIf { row.sim.profile == "CBN" }, row.state.removeSuffix(manual).takeIf { it !in good }).forEach {
+                            "实验性适配".takeIf { row.sim.profile == "CBN" }).forEach {
                             Text(it, style = MaterialTheme.typography.bodyMedium, color = ink)
                         }
+                        Text(shownState(row), style = MaterialTheme.typography.bodyMedium, color = if (!checked && row.state in good) MaterialTheme.colorScheme.primary else ink)
                     }
                     Glyph(R.drawable.ic_next, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -226,7 +229,7 @@ private fun mark(row: SimResult): String = row.sim.slot?.let { "${it + 1}" } ?: 
         }
     }
 }
-private fun place(sim: Sim) = (sim.slot?.let { "卡槽 ${it + 1} · " } ?: "") + "尾号 ${sim.id.takeLast(4)}"
+private fun place(sim: Sim) = (sim.slot?.let { "卡槽 ${it + 1} · " } ?: "") + sim.tail
 
 @Composable internal fun Options(cards: List<SimResult>, initial: Policy, dismiss: () -> Unit, submit: (Action, Policy) -> Unit) {
     var icon4g by remember { mutableStateOf(initial.icon4g) }
@@ -319,11 +322,14 @@ private fun place(sim: Sim) = (sim.slot?.let { "卡槽 ${it + 1} · " } ?: "") +
         "仍然开启", "保持关闭", dismiss = { warn = false }) { warn = false; video = true }
 }
 
-@Composable private fun Toggle(title: String, on: Boolean, last: Boolean, click: () -> Unit) {
+@Composable internal fun Toggle(title: String, on: Boolean, last: Boolean, first: Boolean = false, note: String? = null, enabled: Boolean = true, click: () -> Unit) {
     val source = remember { MutableInteractionSource() }
-    Segment(false, last, Modifier.semantics { toggleableState = androidx.compose.ui.state.ToggleableState(on) }, role = Role.Switch, click = click, source = source) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        Switch(on, null, thumbContent = { if (on) Glyph(R.drawable.ic_check, Modifier.size(SwitchDefaults.IconSize)) }, interactionSource = source)
+    Segment(first, last, Modifier.semantics { toggleableState = androidx.compose.ui.state.ToggleableState(on) }, enabled = enabled, role = Role.Switch, click = click, source = source) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            if (note != null) Text(note, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(on, null, enabled = enabled, thumbContent = { if (on) Glyph(R.drawable.ic_check, Modifier.size(SwitchDefaults.IconSize)) }, interactionSource = source)
     }
 }
 
@@ -396,7 +402,7 @@ private fun place(sim: Sim) = (sim.slot?.let { "卡槽 ${it + 1} · " } ?: "") +
         else -> "—"
     }
     val nr = summaryValue(ConfigPatch.NR)?.trim('[', ']')?.split(',')?.map { it.trim() }
-    val card = work ?: row.state.removeSuffix(manual).split(" · ", limit = 2).let { part ->
+    val card = work ?: shownState(row).split(" · ", limit = 2).let { part ->
         val failed = part[0] == "失败" || part[0] == "配置读取失败"
         Status(part[0], when {
             row.reloadPending && !failed -> "已保存，重载电话服务后生效"
@@ -458,6 +464,11 @@ private fun place(sim: Sim) = (sim.slot?.let { "卡槽 ${it + 1} · " } ?: "") +
                     Section("配置信息")
                     val region = summaryValue(ConfigPatch.COUNTRY)?.takeIf { it.isNotBlank() }?.uppercase()
                     Line("SIM 地区", region ?: if (row.fields.isEmpty() && effective == null) missing else "原始地区", first = true)
+                    Line("手机号尾号", sim.phoneTail ?: "还没读到，VoLTE 注册后会显示")
+                    Line(if (sim.id.length < 15) "卡号开头" else "卡号（ICCID）尾号", if (sim.id.length < 15) sim.id else sim.id.takeLast(4))
+                    if (sim.shared) Segment(false, false) {
+                        Text("系统只按“${sim.fileIccid}”查找这张卡的配置（完整卡号带字母）。卡号开头相同的卡会共用这一份。", style = type.bodyMedium, color = c.onSurfaceVariant)
+                    }
                     Line("运营商编号", if (sim.fileId == sim.carrier) sim.carrier else "${sim.carrier} · 细分 ${sim.fileId}")
                     if (row.fields.isEmpty() || row.savedSource != null || row.state.contains("已重置")) {
                         Line("配置来源", row.savedSource ?: when {

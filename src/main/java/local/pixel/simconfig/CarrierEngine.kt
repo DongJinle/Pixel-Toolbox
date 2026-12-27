@@ -16,13 +16,23 @@ import javax.xml.transform.stream.StreamResult
 internal data class Sim(val id: String, val carrier: String, val base: String?, val slot: Int? = null,
     val conflict: Boolean = false, val home: String = "", val provider: String = "", val network: String = "", val roaming: String = "", val dataRoaming: String = "",
     // Android names its per-SIM config files by the specific carrier id, which can differ from the carrier id.
-    val fileId: String = carrier) {
+    val fileId: String = carrier,
+    // The card number inside those file names; shorter than [id] when the number contains a letter.
+    val fileIccid: String = CarrierPolicy.fileIccid(id), val phoneTail: String? = null,
+    /** The system itself reported [fileId]. */
+    val sure: Boolean = false,
+    /** Several system files exist and the system did not say which one it reads. */
+    val unclear: Boolean = false) {
     val profile get() = if (conflict) "UNKNOWN" else CarrierPolicy.profile(carrier, home)
     val overseas get() = profile == "OVERSEAS"
     val area: String get() = HomeArea.label(home)
     val name: String get() = when (profile) { "CBN" -> "中国广电"; "OVERSEAS" -> if (provider.isBlank()) HomeArea.label(home) else provider; "1435" -> "中国移动"; "1436" -> "中国联通"; "2237" -> "中国电信"; else -> "运营商 $carrier" }
-    val label get() = slot?.let { "卡槽 ${it + 1} · $name" } ?: "$name · 尾号 ${id.takeLast(4)}"
-    val suffix get() = "$id-$fileId.xml"
+    val label get() = slot?.let { "卡槽 ${it + 1} · $name" } ?: "$name · $tail"
+    val suffix get() = "$fileIccid-$fileId.xml"
+    /** Only the start of the number is known, and every card with the same start uses the same file. */
+    val shared get() = !fileIccid.equals(id, true) || id.length < 15
+    /** Always says which number it is: phone numbers and card numbers end differently. */
+    val tail get() = when { phoneTail != null -> "手机号尾号 $phoneTail"; id.length < 15 -> "卡号开头 $id"; else -> "卡号尾号 ${id.takeLast(4)}" }
 }
 internal data class SimResult(val sim: Sim, val state: String, val fields: Map<String, Pair<String?, String?>> = emptyMap(), val canRestore: Boolean = false,
     val live: Map<String, String>? = null, val liveStatus: String? = null, val savedSource: String? = null,
@@ -33,7 +43,7 @@ internal enum class Action { FULL, OVERSEAS, REGION, ICON, RESTORE, RESET }
 internal class CarrierEngine(private val context: Context) {
     private val dir = "/data/user_de/0/com.android.phone/files"
     private val prefix = "carrierconfig-com.google.android.carrier-"
-    private val pattern = Regex("^"+Regex.escape(prefix)+"(override-)?([0-9A-Fa-f]{8,40})-(-1|[0-9]+)\\.xml$")
+    private val pattern = Regex("^"+Regex.escape(prefix)+"(override-)?([0-9A-Fa-f]{4,40})-(-1|[0-9]+)\\.xml$")
     private val prefs = context.getSharedPreferences("card-policy", Context.MODE_PRIVATE)
     private val scratch = File(context.cacheDir, "carrier-snapshot").apply { mkdirs() }
     private var rootArgs = listOf("su", "-c")
@@ -123,31 +133,37 @@ internal class CarrierEngine(private val context: Context) {
                 .createForSubscriptionId(sub.subscriptionId).simSpecificCarrierId }.getOrNull()
                 ?.takeIf { it >= 0 }?.let { id to it.toString() }
         }.toMap()
-        val all = files.groupBy { it.groupValues[2].uppercase() }.mapNotNull { (id, variants) ->
-            val slot = slots[id]
+        val named = files.groupBy { it.groupValues[2].uppercase() }
+        val claimed = slots.keys.map { CarrierPolicy.fileIccid(it) }.toSet()
+        val inserted = slots.map { (id, slot) ->
+            val variants = named[CarrierPolicy.fileIccid(id)].orEmpty()
+            // Only the file the system itself reads counts for an inserted card.
+            val bases = variants.filter { it.groupValues[1].isEmpty() }
             val system = specific[id]
-            if (slot != null && system != null) {
-                // Only the file the system itself reads counts for an inserted card.
-                val base = variants.firstOrNull { it.groupValues[1].isEmpty() && it.groupValues[3] == system }?.value
-                return@mapNotNull Sim(variants.first().groupValues[2], slot.second, base, slot.first, fileId = system)
-            }
+            val file = system ?: (bases.firstOrNull { it.groupValues[3] == slot.second } ?: bases.distinctBy { it.groupValues[3] }.singleOrNull())?.groupValues?.get(3) ?: slot.second
+            Sim(id, slot.second, bases.firstOrNull { it.groupValues[3] == file }?.value, slot.first, fileId = file, sure = system != null,
+                unclear = system == null && bases.distinctBy { it.groupValues[3] }.size > 1)
+        }
+        // A name with a letter was written by an older version of this app; the system never reads it.
+        val all = (inserted + named.filterKeys { it !in claimed && it == CarrierPolicy.fileIccid(it) }.map { (_, variants) ->
             val candidates = variants.filter { it.groupValues[1].isEmpty() }.ifEmpty { variants }
-            val choice = candidates.firstOrNull { it.groupValues[3] == slot?.second }
-                ?: candidates.distinctBy { it.groupValues[3] }.singleOrNull()
-                ?: return@mapNotNull Sim(variants.first().groupValues[2], slot?.second ?: "-1", null, slot?.first)
+            val choice = candidates.distinctBy { it.groupValues[3] }.singleOrNull()
+                ?: return@map Sim(variants.first().groupValues[2], "-1", null)
             val same = variants.filter { it.groupValues[3] == choice.groupValues[3] }
-            Sim(choice.groupValues[2], choice.groupValues[3], same.firstOrNull { it.groupValues[1].isEmpty() }?.value, slot?.first)
-        }.toMutableList()
-        for ((id, info) in slots) if (all.none { it.id.equals(id, true) }) all += Sim(id, info.second, null, info.first, fileId = specific[id] ?: info.second)
+            Sim(choice.groupValues[2], choice.groupValues[3], same.firstOrNull { it.groupValues[1].isEmpty() }?.value)
+        }).toMutableList()
         for ((key, value) in prefs.all) {
             if (!key.startsWith("paused-card:") || value !is String) continue
             val parts = value.split(':')
+            if (parts[0].uppercase() in claimed) continue // The same files as a card in the phone.
             if (parts.size == 2 && parts[0].matches(Regex("[0-9A-Fa-f]{8,40}")) && parts[1].matches(Regex("-1|[0-9]+"))
                 && all.none { it.id.equals(parts[0], true) }) all += Sim(parts[0], parts[1], null)
         }
         val metadata = Regex("""icc_id=([0-9A-Fa-f]{8,40}), sim_id=-?[0-9]+, carrier_id=-?[0-9]+, mcc_string=([0-9]{3}), mnc_string=([0-9]{2,3}), carrier_name=([^\r\n]*)""")
             .findAll(raw).associate { it.groupValues[1].uppercase() to it.groupValues }
-        return all.map { card ->
+        val phones = phoneTails()
+        return all.map { found ->
+            val card = found.copy(phoneTail = phones[found.id.uppercase()])
             val meta = metadata[card.id.uppercase()]
             val home = meta?.let { it[2] + it[3] }.orEmpty()
             val basic = card.copy(home = home, provider = meta?.get(4)?.takeUnless { it == "NULL" }.orEmpty())
@@ -164,6 +180,17 @@ internal class CarrierEngine(private val context: Context) {
                 dataRoaming = when (sub.dataRoaming) { 1 -> "开启"; 0 -> "关闭"; else -> "未知" })
         }.sortedWith(compareBy<Sim> { it.slot ?: Int.MAX_VALUE }.thenBy { it.id }) to identified
     }
+    /** Phone number endings by card number. The network reports the number once VoLTE is registered; the SIM itself often has none. */
+    private fun phoneTails(): Map<String, String> = runCatching {
+        val query = "content query --uri content://telephony/siminfo --projection icc_id"
+        val full = run("$query:phone_number_source_ims:phone_number_source_carrier:number").second.decodeToString()
+        // Android 12 has only the last of the three.
+        val out = if (full.contains("phone_number_source_ims=")) full else run("$query:number").second.decodeToString()
+        Regex("""icc_id=([0-9A-Fa-f]{8,40})(?:, phone_number_source_ims=([^,\r\n]*), phone_number_source_carrier=([^,\r\n]*))?, number=([^,\r\n]*)""")
+            .findAll(out).mapNotNull { m ->
+                m.groupValues.drop(2).firstNotNullOfOrNull { CarrierPolicy.phoneTail(it) }?.let { m.groupValues[1].uppercase() to it }
+            }.toMap()
+    }.getOrDefault(emptyMap())
     private fun key(sim: Sim) = sha(sim.id.uppercase().encodeToByteArray())
     fun needsAutomaticCache(sim: Sim) = sim.slot != null && sim.base == null && reason(sim) == null
     private fun snapshot(sim: Sim) = AtomicFile(File(context.filesDir, "${key(sim)}-last-read.json"))
@@ -201,8 +228,12 @@ internal class CarrierEngine(private val context: Context) {
     }
     private fun pack(bytes: ByteArray?) = bytes?.let { Base64.getEncoder().encodeToString(it) } ?: JSONObject.NULL
     private fun unpack(json: JSONObject, name: String) = if (json.isNull(name)) null else Base64.getDecoder().decode(json.getString(name))
+    /** A backup made under the old, wrong file name cannot be put back. */
+    private fun restorable(sim: Sim) = backup(sim).baseFile.exists() && runCatching {
+        JSONObject(backup(sim).readFully().decodeToString()).optString("file", "${prefix}override-${sim.id}-${sim.fileId}.xml").equals(target(sim), true)
+    }.getOrDefault(false)
     private fun save(sim: Sim, old: ByteArray?, new: ByteArray, policy: Policy) {
-        val record = JSONObject().put("before", pack(old)).put("after", sha(new))
+        val record = JSONObject().put("file", target(sim)).put("before", pack(old)).put("after", sha(new))
             .put("icon", policy.icon4g).put("video", policy.video)
         val file = backup(sim)
         val stream = file.startWrite()
@@ -284,7 +315,7 @@ internal class CarrierEngine(private val context: Context) {
         return original to override
     }
     fun inspect(sim: Sim, note: String? = null): SimResult {
-        val canRestore = backup(sim).baseFile.exists()
+        val canRestore = restorable(sim)
         val state = reason(sim)
         val base = sim.base
         val actual = bytes(target(sim))
@@ -319,12 +350,14 @@ internal class CarrierEngine(private val context: Context) {
         val name = target(sim)
         val old = bytes(name)
         val previous = stored(sim)
+        if (action != Action.RESET && action != Action.RESTORE)
+            check(!sim.unclear) { "这张卡有多份系统配置，无法确定用哪一份。请允许电话权限，再重新检查" }
         when (action) {
             Action.RESET -> {
                 // Keep a read-only display record before deleting the phone's per-SIM files.
                 runCatching { rememberRead(inspect(sim)) }
                 // Remove only exact cache files for this ICCID; unrelated and no-SIM files are untouched.
-                val names = root("ls -1 ${q(dir)}").lines().filter { pattern.matchEntire(it)?.groupValues?.get(2)?.equals(sim.id, true) == true }
+                val names = root("ls -1 ${q(dir)}").lines().filter { pattern.matchEntire(it)?.groupValues?.get(2)?.let { id -> id.equals(sim.fileIccid, true) || id.equals(sim.id, true) } == true }
                 val originals = names.associateWith { bytes(it) ?: error("配置在确认后发生变化") }
                 setState(sim, "已重置 · 仅手动写入", Policy())
                 try {
@@ -355,9 +388,9 @@ internal class CarrierEngine(private val context: Context) {
                     check(sim.slot != null && CarrierPolicy.supports(sim.profile)) {
                         "缺少系统缓存，请插入此卡并确认运营商后再手动写入"
                     }
-                    val paused = prefs.getString("paused-card:${key(sim)}", null)
-                    check(paused != null && paused.substringAfterLast(':') == sim.carrier) {
-                        "缺少可核实的原始运营商配置，暂不能写入"
+                    // Without the system's own file, the name is only certain when the system named the carrier itself.
+                    check(sim.sure) {
+                        "系统还没有生成这张卡的配置。请允许电话权限，等信号恢复后重新检查"
                     }
                 }
                 if (action == Action.FULL && !CarrierPolicy.supports(sim.profile)) return inspect(sim)

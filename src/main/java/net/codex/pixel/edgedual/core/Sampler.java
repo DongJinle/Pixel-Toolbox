@@ -13,18 +13,24 @@ final class Sampler {
     static final int NONE = 0;                      // fully transparent int: "do not fill"
     private static final float SX = 0.1f;
     private final Constructor<?> argsB;
-    private final Method crop, scale, format, exclude, build, capture, secure, asBitmap, close;
+    private final Method crop, scale, format, exclude, build, capture, secure, asBitmap, close, buffer;
 
     Sampler() throws Exception {
-        Class<?> sc = Class.forName("android.window.ScreenCaptureInternal");
-        Class<?> b = Class.forName("android.window.ScreenCaptureInternal$LayerCaptureArgs$Builder");
-        Class<?> args = Class.forName("android.window.ScreenCaptureInternal$LayerCaptureArgs");
-        Class<?> buf = Class.forName("android.window.ScreenCaptureInternal$ScreenshotHardwareBuffer");
+        // Android 15 and 16 have the same members in ScreenCapture; later that name is a different, public class.
+        Class<?> sc;
+        try { sc = Class.forName("android.window.ScreenCaptureInternal"); } catch (ClassNotFoundException older) { sc = Class.forName("android.window.ScreenCapture"); }
+        String in = sc.getName();
+        Class<?> b = Class.forName(in + "$LayerCaptureArgs$Builder");
+        Class<?> args = Class.forName(in + "$LayerCaptureArgs");
+        Class<?> buf = Class.forName(in + "$ScreenshotHardwareBuffer");
         argsB = b.getConstructor(SurfaceControl.class);
         crop = Ref.m(b, "setSourceCrop", Rect.class); scale = Ref.m(b, "setFrameScale", float.class, float.class);
         format = Ref.m(b, "setPixelFormat", int.class); exclude = Ref.m(b, "setExcludeLayers", SurfaceControl[].class);
         build = Ref.m(b, "build"); capture = Ref.m(sc, "captureLayers", args);
-        secure = Ref.m(buf, "containsSecureLayers"); asBitmap = Ref.m(buf, "asBitmap"); close = Ref.m(buf, "close");
+        secure = Ref.m(buf, "containsSecureLayers"); asBitmap = Ref.m(buf, "asBitmap");
+        Method c = null, g = null;
+        try { c = Ref.m(buf, "close"); } catch (NoSuchMethodException older) { g = Ref.m(buf, "getHardwareBuffer"); } // no close() before Android 17
+        close = c; buffer = g;
     }
 
     /** @param strip navigation strip in window coordinates. Returns an opaque colour, or NONE. Null = capture failed. */
@@ -50,7 +56,8 @@ final class Sampler {
         } finally {
             if (sw != null) sw.recycle();
             if (hw != null) hw.recycle();
-            close.invoke(buf);
+            if (close != null) close.invoke(buf);
+            else if (buffer.invoke(buf) instanceof android.hardware.HardwareBuffer b2) b2.close();
         }
     }
 

@@ -49,6 +49,21 @@ internal class Model private constructor(private val context: Context) {
     var lastInventory by mutableStateOf<Pair<List<Sim>, Boolean>?>(null)
     var lastStamp by mutableStateOf<String?>(null)
     var lastPhonePermission by mutableStateOf<Boolean?>(null)
+    /** Values the system uses right now, readable without root. Null until the phone permission is granted. */
+    var bare by mutableStateOf<List<Bare>?>(null); private set
+    private var afterPhone: ((Boolean) -> Unit)? = null
+    private fun hasPhone() = context.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    /** Runs [then] once the phone permission has been answered, so that nothing has to be tapped twice. */
+    fun withPhone(request: () -> Unit, then: (Boolean) -> Unit) { if (hasPhone()) then(true) else { afterPhone = then; request() } }
+    fun phoneAnswered(granted: Boolean) {
+        val then = afterPhone ?: return
+        afterPhone = null
+        scope.launch { while (busy) delay(50); then(granted) }
+    }
+    fun readBare() {
+        if (!hasPhone()) { bare = null; return }
+        scope.launch { bare = withContext(Dispatchers.IO) { runCatching { readWithoutRoot(context) }.getOrDefault(emptyList()) } }
+    }
     fun scan(force: Boolean = true, retryMissingCache: Boolean = true) {
         if (busy || !tools.root) return // Root is only used after the user has asked for it.
         busy = true
@@ -115,10 +130,13 @@ internal class Model private constructor(private val context: Context) {
         scope.launch {
             try {
                 val updates = withContext(Dispatchers.IO) {
+                    val writes = action in listOf(Action.FULL, Action.OVERSEAS, Action.ICON, Action.REGION)
+                    // Read again: the permission may have just been granted, and only then is the file name certain.
+                    val now = if (writes) runCatching { engine.cards() } else null
                     targets.map { row ->
                         try {
-                            val sim = if (action in listOf(Action.FULL, Action.OVERSEAS, Action.ICON, Action.REGION) && row.sim.base == null) {
-                                val (cards, identified) = engine.cards()
+                            val sim = if (writes) {
+                                val (cards, identified) = now!!.getOrThrow()
                                 val fresh = cards.firstOrNull { it.id.equals(row.sim.id, true) }
                                     ?: error("未找到此卡，请重新检查")
                                 check(fresh.base != null || (identified && fresh.slot != null)) {
@@ -152,10 +170,8 @@ internal class Model private constructor(private val context: Context) {
     }
     fun reloadPhone(requestPhone: () -> Unit) {
         if (busy) return
-        if (context.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPhone()
-            reloadStatus = "请先授权电话权限，才能确认当前没有通话"
-            return
+        if (!hasPhone()) return withPhone(requestPhone) {
+            if (it) reloadPhone(requestPhone) else reloadStatus = "没有电话权限，无法确认是否正在通话，所以没有重载。可以在系统设置里允许后再试。"
         }
         busy = true
         reloadStatus = "正在重载电话服务…"
@@ -183,6 +199,9 @@ internal class Model private constructor(private val context: Context) {
                 detail = detail?.copy(reloadPending = false)
                 reloadStatus = "电话服务已重启。等网络恢复后，可在「系统生效值」核对。"
                 scan()
+                // The phone number arrives with the VoLTE registration, some seconds after the service is back.
+                delay(9000)
+                if (visible > 0) refresh()
             }
         }
     }
@@ -198,7 +217,7 @@ internal class Model private constructor(private val context: Context) {
     }
     fun stop() { if (--visible == 0) { context.unregisterReceiver(receiver); settle?.cancel(); queued = false } }
     fun resume() { tools.poll(); refresh() }
-    private fun refresh() { if (busy) queued = true else scan(force = !loaded) }
+    private fun refresh() { if (!tools.root) readBare() else if (busy) queued = true else scan(force = !loaded) }
     /** Ends a job and runs the check that was asked for meanwhile. */
     private fun idle() {
         busy = false
@@ -243,13 +262,13 @@ internal class Model private constructor(private val context: Context) {
     asks.sheet?.let { cards ->
         val policies = remember(cards) { cards.map { m.engine.stored(it.sim) } }
         val initial = policies.distinct().singleOrNull() ?: Policy()
-        Options(cards, initial, dismiss = { asks.sheet = null }, submit = { action, options -> asks.sheet = null; m.operate(cards, action, options) })
+        Options(cards, initial, dismiss = { asks.sheet = null }, submit = { action, options -> asks.sheet = null; m.withPhone(requestPhone) { m.operate(cards, action, options) } })
     }
     asks.confirm?.let { (action, cards) ->
         val reset = action == Action.RESET
         Ask(if (reset) R.drawable.ic_alert else R.drawable.ic_reset, if (reset) "重置 SIM 配置？" else "恢复写入前配置？",
             (if (reset) "删除所选卡的 CarrierConfig 缓存及覆盖。系统再次识别卡时会重新生成。APN 等独立设置由系统管理。"
-            else "还原本工具最近一次写入前的配置。") + "\n\n" + cards.joinToString("\n") { it.sim.label },
+            else "还原本工具最近一次写入前的配置。") + (if (cards.any { it.sim.shared }) "\n\n卡号带字母的卡会和卡号开头相同的卡共用配置，它们也会受影响。" else "") + "\n\n" + cards.joinToString("\n") { it.sim.label },
             if (reset) "确认重置" else "确认恢复", danger = reset, dismiss = { asks.confirm = null }) { asks.confirm = null; m.operate(cards, action) }
     }
 }
@@ -305,17 +324,34 @@ internal fun readSystemValues(context: android.content.Context, sim: Sim, invent
     val verified = inventory?.second == true && inventory.first.any { it.slot == slot && it.id.equals(sim.id, true) }
     check(if (active.isNotEmpty()) active.equals(sim.id, true) else verified) { "无法核实卡槽内的 SIM，请重新检查" }
     val cm = context.getSystemService(CarrierConfigManager::class.java)
-    @Suppress("DEPRECATION")
-    val bundle = if (android.os.Build.VERSION.SDK_INT >= 34) cm.getConfigForSubId(sub.subscriptionId, *liveFields.map { it.second }.toTypedArray())
-        else cm.getConfigForSubId(sub.subscriptionId)
-    check(bundle != null && CarrierConfigManager.isConfigForIdentifiedCarrier(bundle)) { "系统配置尚未就绪" }
+    val values = liveValues(cm, sub.subscriptionId)
     check(sm.activeSubscriptionInfoList.orEmpty().any { it.simSlotIndex == slot && it.subscriptionId == sub.subscriptionId }) {
         "卡槽内的 SIM 已变化，请重新检查"
     }
+    return values
+}
+
+private fun liveValues(cm: CarrierConfigManager, subId: Int): Map<String, String> {
+    @Suppress("DEPRECATION")
+    val bundle = if (android.os.Build.VERSION.SDK_INT >= 34) cm.getConfigForSubId(subId, *liveFields.map { it.second }.toTypedArray())
+        else cm.getConfigForSubId(subId)
+    check(bundle != null && CarrierConfigManager.isConfigForIdentifiedCarrier(bundle)) { "系统配置尚未就绪" }
     return liveFields.mapNotNull { (_, key) ->
         @Suppress("DEPRECATION") val value = bundle.get(key)
         value?.let { key to if (it is IntArray) it.contentToString() else it.toString() }
     }.toMap()
+}
+
+internal class Bare(val name: String, val text: String)
+private fun readWithoutRoot(context: Context): List<Bare> {
+    val cm = context.getSystemService(CarrierConfigManager::class.java)
+    return context.getSystemService(SubscriptionManager::class.java).activeSubscriptionInfoList.orEmpty().sortedBy { it.simSlotIndex }.map { sub ->
+        val text = runCatching { liveValues(cm, sub.subscriptionId) }.fold({ v ->
+            fun on(key: String) = if (v[key] == "true") "已开" else "未开"
+            "VoLTE ${on(ConfigPatch.VOLTE)} · Vo5G ${on("vonr_enabled_bool")} · SIM 地区 ${v[ConfigPatch.COUNTRY]?.takeIf { it.isNotBlank() }?.uppercase() ?: "原始"}"
+        }, { it.message ?: "无法读取" })
+        Bare("卡槽 ${sub.simSlotIndex + 1} · ${sub.carrierName ?: "SIM"}", text)
+    }
 }
 
 internal fun engineCardsForRead(context: android.content.Context) =

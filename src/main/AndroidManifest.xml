@@ -1,5 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission"/>
     <application android:label="Pixel 工具箱" android:icon="@mipmap/ic_launcher" android:allowBackup="false" android:supportsRtl="true"
         android:enableOnBackInvokedCallback="true" android:theme="@style/App">

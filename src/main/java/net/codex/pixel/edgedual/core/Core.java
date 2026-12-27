@@ -26,7 +26,7 @@ public final class Core {
         h.post(new Runnable() { @Override public void run() {
             if (stopped) return;
             if (!"1".equals(prop("sys.boot_completed"))) { h.postDelayed(this, 1000); return; }
-            try { init(cl); } catch (Throwable t) { error = t.toString(); host.log("init " + android.util.Log.getStackTraceString(t)); }
+            try { init(cl); } catch (Throwable t) { error = t.toString(); host.log("init " + android.util.Log.getStackTraceString(t)); h.postDelayed(() -> Entry.GUARD.delete(), 45000); }
         } });
     }
     private static String prop(String k) {
@@ -41,16 +41,18 @@ public final class Core {
         observer = new ContentObserver(h) { @Override public void onChange(boolean self) { apply(); } };
         for (String k : new String[]{Keys.MODE, Keys.EX_EXTEND, Keys.EX_FILL})
             r.registerContentObserver(Settings.Global.getUriFor(k), false, observer);
-        wm = new Wm(cl); fill = new Fill(wm, host, h);
+        wm = new Wm(cl);
+        // Without a way to sample colours, "extend" must still work.
+        try { fill = new Fill(wm, host, h); } catch (Throwable t) { host.log("fill unavailable " + android.util.Log.getStackTraceString(t)); }
         unhook = host.hookAfter(wm.adjust, (self, a, res) -> {
             Config c = cfg;
             return c.mode == Keys.EXTEND ? Extend.adjust(wm, c, a[0], res) : res;
         });
-        unhookDraw = host.hookAfter(wm.finishDrawing, (self, a, res) -> { fill.onDrawn(self); return res; });
-        screen = new BroadcastReceiver() { @Override public void onReceive(Context c, Intent i) { fill.screen(Intent.ACTION_SCREEN_ON.equals(i.getAction())); } };
+        if (fill != null) unhookDraw = host.hookAfter(wm.finishDrawing, (self, a, res) -> { fill.onDrawn(self); return res; });
+        screen = new BroadcastReceiver() { @Override public void onReceive(Context c, Intent i) { if (fill != null) fill.screen(Intent.ACTION_SCREEN_ON.equals(i.getAction())); } };
         IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_ON); f.addAction(Intent.ACTION_SCREEN_OFF);
         ctx.registerReceiver(screen, f, null, h);
-        fill.screen(ctx.getSystemService(PowerManager.class).isInteractive());
+        if (fill != null) fill.screen(ctx.getSystemService(PowerManager.class).isInteractive());
         apply();
         h.postDelayed(() -> Entry.GUARD.delete(), 45000);
         host.log("ready");
@@ -60,7 +62,7 @@ public final class Core {
         Config c = Config.read(ctx.getContentResolver()), old = cfg;
         cfg = c;
         try {
-            fill.configure(c);
+            if (fill != null) fill.configure(c);
             if (c.mode == Keys.EXTEND || old.mode == Keys.EXTEND) redispatch();
             host.log("mode=" + c.mode + " exExtend=" + c.exExtend + " exFill=" + c.exFill);
         } catch (Throwable t) { host.log("apply " + t); }
@@ -80,7 +82,7 @@ public final class Core {
             if (i.hasExtra(Keys.MODE)) Settings.Global.putInt(r, Keys.MODE, i.getIntExtra(Keys.MODE, 0));
             for (String k : new String[]{Keys.EX_EXTEND, Keys.EX_FILL})
                 if (i.hasExtra(k)) Settings.Global.putString(r, k, i.getStringExtra(k));
-            if (isOrderedBroadcast()) { setResultCode(error == null ? 1 : 2); setResultData(error != null ? error : Keys.VERSION + (tripped ? " · 熔断保护已触发" : "")); }
+            if (isOrderedBroadcast()) { setResultCode(error == null ? 1 : 2); setResultData(error != null ? error : Keys.VERSION + (tripped ? " · 熔断保护已触发" : "") + (wm != null && fill == null ? Keys.NO_FILL : "")); }
         } };
         ctx.registerReceiver(command, new IntentFilter(Keys.ACTION), null, h, Context.RECEIVER_EXPORTED);
     }
